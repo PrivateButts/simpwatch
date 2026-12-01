@@ -899,19 +899,20 @@ class TwitchSimpBot(commands.Bot):
                 self._reply_grant_cache.clear()
 
                 if set(new_channels) != set(self._channel_logins) or new_reply != self._reply_channels:
-                    logger.info(
-                        "Channel config changed. monitored=%s reply=%s",
+                    # NOTE: do NOT self.close() here and keep running: close()
+                    # tears down the shared HTTP session while the process (and
+                    # its EventSub/IRC receivers) stays alive, leaving the bot
+                    # able to read chat but unable to send anything
+                    # ("Session is closed" on every reply). Exit instead so
+                    # Kubernetes restarts the pod fresh with the new config.
+                    logger.warning(
+                        "Channel config changed. monitored=%s reply=%s; exiting "
+                        "process for container restart with new config",
                         new_channels,
                         sorted(new_reply),
                     )
-                    self._channel_logins = list(new_channels)
-                    self._reply_channels = new_reply
-                    self._stop_background_tasks()
-                    try:
-                        await asyncio.wait_for(self.close(), timeout=5)
-                    except Exception:
-                        pass
-                    return
+                    clear_heartbeat()
+                    _flush_errors_and_exit()
         except asyncio.CancelledError:
             raise
 
@@ -1012,7 +1013,7 @@ class TwitchSimpBot(commands.Bot):
 
         try:
             await self._process_message(message, content)
-        except Exception:
+        except Exception as exc:
             _stats["errors"] += 1
             twitch_errors_total.labels("event_message_exception").inc()
             logger.exception(
@@ -1021,6 +1022,16 @@ class TwitchSimpBot(commands.Bot):
                 self._message_author_name(message),
                 content[:80],
             )
+            if isinstance(exc, RuntimeError) and "Session is closed" in str(exc):
+                # The shared HTTP session is dead (e.g. close() ran without a
+                # reconnect). Receives keep working but every send fails, so
+                # exit for a container restart instead of running deaf-mute.
+                twitch_errors_total.labels("session_closed_exit").inc()
+                logger.critical(
+                    "Twitch HTTP session is closed; exiting process for container restart"
+                )
+                clear_heartbeat()
+                _flush_errors_and_exit()
 
     async def _process_message(self, message, content: str) -> None:
         source_broadcaster = getattr(message, "source_broadcaster", None)

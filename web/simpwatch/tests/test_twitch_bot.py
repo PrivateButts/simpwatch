@@ -181,6 +181,35 @@ class EventMessageRoutingTests(SimpleTestCase):
         self.assertEqual(_stats["messages_seen"], 1)
         self.assertEqual(_stats["errors"], 1)
 
+    async def test_session_closed_triggers_restart_exit(self):
+        """A dead HTTP session must exit for restart, not run deaf-mute."""
+        bot = _make_bot()
+        msg = _message()
+        with patch.object(
+            bot,
+            "_process_message",
+            AsyncMock(side_effect=RuntimeError("Session is closed")),
+        ), patch.object(twitch_main, "_flush_errors_and_exit") as mock_exit, patch.object(
+            twitch_main, "clear_heartbeat"
+        ):
+            await bot.event_message(msg)
+        mock_exit.assert_called_once()
+        self.assertEqual(
+            _counter_value(
+                "simpwatch_twitch_errors_total", {"kind": "session_closed_exit"}
+            ),
+            1.0,
+        )
+
+    async def test_generic_processing_exception_does_not_exit(self):
+        bot = _make_bot()
+        msg = _message()
+        with patch.object(
+            bot, "_process_message", AsyncMock(side_effect=RuntimeError("boom"))
+        ), patch.object(twitch_main, "_flush_errors_and_exit") as mock_exit:
+            await bot.event_message(msg)
+        mock_exit.assert_not_called()
+
     async def test_reply_mention_stripped_before_processing(self):
         """Reply @parentUser prefix is stripped before _process_message receives content."""
         bot = _make_bot()
@@ -231,6 +260,61 @@ class EventMessageRoutingTests(SimpleTestCase):
         msg.channel.send.assert_awaited_once()
         self.assertIn("HAPPY PRIDE", msg.channel.send.call_args[0][0])
         self.assertEqual(_stats["commands_seen"], 0)
+
+
+class _RestartExitSentinel(Exception):
+    """Raised by the mocked _flush_errors_and_exit to stop the reload loop."""
+
+
+class ChannelReloadLoopTests(SimpleTestCase):
+    """The reload loop must restart the pod on config change, not close in place."""
+
+    async def test_config_change_exits_for_restart(self):
+        bot = _make_bot()
+        bot._channel_logins = ["streamerchan"]
+        bot._reply_channels = set()
+
+        def _exit(*_args, **_kwargs):
+            raise _RestartExitSentinel()
+
+        with patch.object(
+            twitch_main, "get_monitored_channels", return_value=["streamerchan", "newchan"]
+        ), patch.object(twitch_main, "get_reply_channels", return_value=set()), patch.object(
+            twitch_main, "_CHANNEL_RELOAD_INTERVAL_SECONDS", 0.01
+        ), patch.object(
+            twitch_main, "_flush_errors_and_exit", side_effect=_exit
+        ) as mock_exit, patch.object(
+            twitch_main, "clear_heartbeat"
+        ):
+            with self.assertRaises(_RestartExitSentinel):
+                await bot._channel_reload_loop()
+        mock_exit.assert_called_once()
+
+    async def test_no_change_keeps_looping_without_exit(self):
+        bot = _make_bot()
+        bot._channel_logins = ["streamerchan"]
+        bot._reply_channels = set()
+
+        sleeps = 0
+
+        async def _sleep_once(_delay):
+            nonlocal sleeps
+            sleeps += 1
+            if sleeps >= 2:
+                raise asyncio.CancelledError()
+
+        with patch.object(
+            twitch_main, "get_monitored_channels", return_value=["streamerchan"]
+        ), patch.object(twitch_main, "get_reply_channels", return_value=set()), patch.object(
+            twitch_main, "_CHANNEL_RELOAD_INTERVAL_SECONDS", 0.01
+        ), patch.object(
+            twitch_main, "_flush_errors_and_exit"
+        ) as mock_exit, patch(
+            "asyncio.sleep", side_effect=_sleep_once
+        ):
+            with self.assertRaises(asyncio.CancelledError):
+                await bot._channel_reload_loop()
+        mock_exit.assert_not_called()
 
 
 class ProcessMessageSimpTests(SimpleTestCase):

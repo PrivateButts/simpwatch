@@ -96,6 +96,77 @@ _DB_CALL_TIMEOUT_SECONDS = int(
 )
 _crash_times: list[float] = []
 
+# --- Outbound chat pacing ----------------------------------------------------
+# Twitch rejects chat sends that exceed its per-account limit: the helix
+# /chat/messages call answers HTTP 429 "sending messages too quickly", or the
+# EventSub reply path raises MessageRejectedError (msg_rejected). Without
+# pacing, one chat burst silently swallows real command replies, so sends are
+# metered through a token bucket and retried when Twitch throttles us.
+_SEND_RATE_PER_SEC = float(os.getenv("TWITCH_SEND_RATE_PER_SEC", "0.6"))
+_SEND_BURST = int(os.getenv("TWITCH_SEND_BURST", "6"))
+_SEND_MAX_WAIT_SECONDS = float(os.getenv("TWITCH_SEND_MAX_WAIT_SECONDS", "20"))
+_SEND_RETRY_BACKOFF_SECONDS = float(
+    os.getenv("TWITCH_SEND_RETRY_BACKOFF_SECONDS", "3")
+)
+_SEND_MAX_ATTEMPTS = int(os.getenv("TWITCH_SEND_MAX_ATTEMPTS", "3"))
+
+
+class _SendRateLimiter:
+    """Token-bucket pacer for outbound chat messages."""
+
+    def __init__(self, rate_per_sec: float, burst: int) -> None:
+        self._rate = max(float(rate_per_sec), 0.01)
+        self._burst = max(int(burst), 1)
+        self._tokens = float(self._burst)
+        self._updated = time.monotonic()
+        self._lock = asyncio.Lock()
+
+    def reset(self) -> None:
+        self._tokens = float(self._burst)
+        self._updated = time.monotonic()
+
+    def _refill(self, now: float) -> None:
+        if now > self._updated:
+            self._tokens = min(
+                self._burst, self._tokens + (now - self._updated) * self._rate
+            )
+            self._updated = now
+
+    async def acquire(self, max_wait: float) -> float:
+        """Wait for a token. Raises asyncio.TimeoutError past *max_wait*."""
+        waited = 0.0
+        while True:
+            async with self._lock:
+                now = time.monotonic()
+                self._refill(now)
+                if self._tokens >= 1.0:
+                    self._tokens -= 1.0
+                    return waited
+                wait_for = (1.0 - self._tokens) / self._rate
+            if waited + wait_for > max_wait:
+                raise asyncio.TimeoutError(
+                    f"chat send pacing wait of {wait_for:.1f}s exceeds {max_wait:.1f}s"
+                )
+            await asyncio.sleep(wait_for)
+            waited += wait_for
+
+
+_send_rate_limiter = _SendRateLimiter(_SEND_RATE_PER_SEC, _SEND_BURST)
+
+
+def _is_chat_rate_limited(exc: BaseException) -> bool:
+    """True when *exc* means Twitch throttled the send (not a real failure)."""
+    if type(exc).__name__ == "MessageRejectedError":
+        return True
+    if getattr(exc, "status", None) == 429:
+        return True
+    text = str(exc).lower()
+    return (
+        "too many requests" in text
+        or "sending messages too quickly" in text
+        or "msg_rejected" in text
+    )
+
 _twitch_app_token_cache: dict[str, str | float] = {
     "token": "",
     "expires_at": 0.0,
@@ -662,11 +733,40 @@ class TwitchSimpBot(commands.Bot):
         logger.error("TwitchIO event error original=%r error=%r", original, error)
 
     async def _send_message(self, message, content: str) -> None:
-        """Send a message to chat using the appropriate method.
+        """Send a chat message, paced and retried when Twitch throttles us."""
+        for attempt in range(1, _SEND_MAX_ATTEMPTS + 1):
+            try:
+                await _send_rate_limiter.acquire(_SEND_MAX_WAIT_SECONDS)
+            except asyncio.TimeoutError:
+                _stats["errors"] += 1
+                twitch_errors_total.labels("chat_send_dropped").inc()
+                logger.error(
+                    "Dropping chat reply: send pacing saturated channel=%s content=%r",
+                    self._message_channel_name(message),
+                    content[:80],
+                )
+                return
+            try:
+                await self._send_message_once(message, content)
+                return
+            except Exception as exc:
+                if not _is_chat_rate_limited(exc) or attempt >= _SEND_MAX_ATTEMPTS:
+                    raise
+                _stats["errors"] += 1
+                twitch_errors_total.labels("chat_rate_limited").inc()
+                delay = _SEND_RETRY_BACKOFF_SECONDS * attempt
+                logger.warning(
+                    "Chat send rate limited (attempt %d/%d), backing off %.1fs "
+                    "channel=%s",
+                    attempt,
+                    _SEND_MAX_ATTEMPTS,
+                    delay,
+                    self._message_channel_name(message),
+                )
+                await asyncio.sleep(delay)
 
-        For EventSub chat messages: prefer the event's respond helper.
-        For IRC/test messages: use channel.send (for backwards compatibility and tests).
-        """
+    async def _send_message_once(self, message, content: str) -> None:
+        """One delivery attempt. Rate-limit errors are re-raised to the caller."""
         if hasattr(message, "respond"):
             channel_name = self._message_channel_name(message).strip().lower()
             if not await self._is_reply_authorized_for_channel(channel_name):
@@ -678,23 +778,28 @@ class TwitchSimpBot(commands.Bot):
                 try:
                     await message.respond(content)
                     return
-                except HTTPException as exc:
-                    status = getattr(exc, "status", None)
-                    detail = str(exc)
-                    channel_name = self._message_channel_name(message)
-                    if status == 401 and "channel:bot" in detail:
-                        logger.error(
-                            "Twitch reply unauthorized for channel=%s. "
-                            "Either grant channel:bot to this app for that broadcaster "
-                            "or make the bot a moderator in the channel.",
-                            channel_name,
-                        )
+                except Exception as exc:
+                    if _is_chat_rate_limited(exc):
+                        raise
+                    if isinstance(exc, HTTPException):
+                        status = getattr(exc, "status", None)
+                        detail = str(exc)
+                        channel_name = self._message_channel_name(message)
+                        if status == 401 and "channel:bot" in detail:
+                            logger.error(
+                                "Twitch reply unauthorized for channel=%s. "
+                                "Either grant channel:bot to this app for that broadcaster "
+                                "or make the bot a moderator in the channel.",
+                                channel_name,
+                            )
+                        else:
+                            logger.exception(
+                                "Failed to send EventSub response via message.respond"
+                            )
                     else:
                         logger.exception(
                             "Failed to send EventSub response via message.respond"
                         )
-                except Exception:
-                    logger.exception("Failed to send EventSub response via message.respond")
 
         # Fallback: try channel.send (IRC or test mocks)
         channel = getattr(message, "channel", None)
@@ -760,6 +865,30 @@ class TwitchSimpBot(commands.Bot):
             or getattr(author, "display_name", None)
             or TwitchSimpBot._message_author_name(message)
         )
+
+    def _is_self_authored(self, message) -> bool:
+        """True when *message* was sent by this bot's own account."""
+        author_id = self._message_author_id(message)
+        if author_id:
+            for attr in ("_bot_id", "bot_id"):
+                try:
+                    value = getattr(self, attr, None)
+                except Exception:
+                    value = None
+                if value and str(value) == author_id:
+                    return True
+
+        author_name = (self._message_author_name(message) or "").strip().lower()
+        if not author_name:
+            return False
+        for attr in ("nick", "_bot_username"):
+            try:
+                value = getattr(self, attr, None)
+            except Exception:
+                value = None
+            if value and str(value).strip().lower() == author_name:
+                return True
+        return False
 
     async def _send_crimecheck_summary(
         self, message, target_username: str | None = None
@@ -986,6 +1115,18 @@ class TwitchSimpBot(commands.Bot):
 
     async def event_message(self, message):
         if getattr(message, "echo", False):
+            return
+        if self._is_self_authored(message):
+            # EventSub chat messages carry no echo flag, so the bot's own
+            # replies come back as fresh input. Processing them makes the
+            # "happy pride" easter egg reply to itself in a loop and burns
+            # the account's chat rate limit, which silently drops real
+            # command replies.
+            logger.debug(
+                "Ignoring own chat message channel=%s content=%r",
+                self._message_channel_name(message),
+                (getattr(message, "content", "") or "")[:80],
+            )
             return
 
         self._last_message_at = time.monotonic()

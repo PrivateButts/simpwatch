@@ -62,6 +62,7 @@ def _make_bot(
     bot.nick = nick
     if reply_channels is not None:
         bot._reply_channels = reply_channels
+    twitch_main._send_rate_limiter.reset()
     return bot
 
 
@@ -1483,3 +1484,148 @@ class DatabaseCallTests(SimpleTestCase):
 
         mock_clear.assert_called_once()
         mock_exit.assert_called_once_with(1)
+
+
+def _http_429_error():
+    from twitchio.exceptions import HTTPException
+
+    return HTTPException(
+        "Request https://api.twitch.tv/helix/chat/messages failed with status 429: "
+        "{'error': 'Too Many Requests', 'status': 429, 'message': 'Your message was "
+        "not sent because you are sending messages too quickly.'}",
+        status=429,
+        extra="too many requests",
+    )
+
+
+def _message_rejected_error():
+    from twitchio.exceptions import MessageRejectedError
+
+    return MessageRejectedError(
+        "Twitch rejected your message to 'cftimo': 'Your message could not be sent, "
+        "please try again later.' (msg_rejected)",
+        message=SimpleNamespace(
+            dropped_code=2000,
+            dropped_message="Your message could not be sent, please try again later.",
+        ),
+        channel=SimpleNamespace(name="cftimo"),
+        content="hello",
+    )
+
+
+class SelfMessageFilterTests(SimpleTestCase):
+    """The bot must never treat its own chat output as new input.
+
+    EventSub chat messages arrive without twitchio's IRC ``echo`` flag, so the
+    bot's own replies came back as fresh messages. The "happy pride" easter egg
+    then replied to itself in a loop until Twitch rate-limited the account,
+    which silently swallowed real command replies.
+    """
+
+    async def test_event_message_ignores_own_message_by_author_id(self):
+        bot = _make_bot()
+        msg = _message(
+            "IntersexPride HAPPY PRIDE AsexualPride", author_id="test-bot-id"
+        )
+        msg.respond = AsyncMock()
+
+        with patch.object(bot, "_send_message", AsyncMock()) as send_mock:
+            await bot.event_message(msg)
+
+        send_mock.assert_not_awaited()
+
+    async def test_event_message_ignores_own_message_by_nick(self):
+        bot = _make_bot(nick="simplympics")
+        msg = _message(
+            "happy pride", author_id="999", author_name="SIMPlympics"
+        )
+
+        with patch.object(bot, "_send_message", AsyncMock()) as send_mock:
+            await bot.event_message(msg)
+
+        send_mock.assert_not_awaited()
+
+    async def test_event_message_still_answers_other_chatters(self):
+        bot = _make_bot()
+        msg = _message("happy pride", author_id="viewer-1", author_name="viewer")
+
+        with patch.object(bot, "_send_message", AsyncMock()) as send_mock:
+            await bot.event_message(msg)
+
+        send_mock.assert_awaited_once()
+        self.assertIn("HAPPY PRIDE", send_mock.await_args.args[1])
+
+
+class ChatSendRateLimitTests(SimpleTestCase):
+    def setUp(self) -> None:
+        twitch_main._send_rate_limiter.reset()
+        for key in _stats:
+            _stats[key] = 0
+
+    async def test_rate_limited_respond_is_retried(self):
+        bot = _make_bot(reply_channels={"streamerchan"})
+        msg = _message("!simp", channel="streamerchan")
+        msg.respond = AsyncMock(side_effect=[_http_429_error(), None])
+
+        with patch.object(
+            bot, "_is_reply_authorized_for_channel", AsyncMock(return_value=True)
+        ), patch.object(twitch_main.asyncio, "sleep", AsyncMock()) as sleep_mock:
+            await bot._send_message(msg, "hello")
+
+        self.assertEqual(msg.respond.await_count, 2)
+        self.assertTrue(sleep_mock.await_count >= 1)
+        msg.channel.send.assert_not_awaited()
+
+    async def test_message_rejected_error_is_retried(self):
+        bot = _make_bot(reply_channels={"streamerchan"})
+        msg = _message("!simp", channel="streamerchan")
+        msg.respond = AsyncMock(side_effect=[_message_rejected_error(), None])
+
+        with patch.object(
+            bot, "_is_reply_authorized_for_channel", AsyncMock(return_value=True)
+        ), patch.object(twitch_main.asyncio, "sleep", AsyncMock()):
+            await bot._send_message(msg, "hello")
+
+        self.assertEqual(msg.respond.await_count, 2)
+        msg.channel.send.assert_not_awaited()
+
+    async def test_rate_limited_send_gives_up_after_max_attempts(self):
+        bot = _make_bot(reply_channels={"streamerchan"})
+        msg = _message("!simp", channel="streamerchan")
+        msg.respond = AsyncMock(side_effect=_http_429_error())
+
+        with patch.object(
+            bot, "_is_reply_authorized_for_channel", AsyncMock(return_value=True)
+        ), patch.object(twitch_main.asyncio, "sleep", AsyncMock()):
+            with self.assertRaises(Exception):
+                await bot._send_message(msg, "hello")
+
+        self.assertEqual(
+            msg.respond.await_count, twitch_main._SEND_MAX_ATTEMPTS
+        )
+        # A throttled reply must not fall through to a second send path
+        msg.channel.send.assert_not_awaited()
+
+    async def test_reply_is_dropped_when_pacing_is_saturated(self):
+        bot = _make_bot(reply_channels={"streamerchan"})
+        msg = _message("!simp", channel="streamerchan")
+        msg.respond = AsyncMock()
+        limiter = twitch_main._SendRateLimiter(0.001, 1)
+        await limiter.acquire(10)
+
+        with patch.object(twitch_main, "_send_rate_limiter", limiter), \
+             patch.object(twitch_main, "_SEND_MAX_WAIT_SECONDS", 0.0), \
+             patch.object(
+                 bot, "_is_reply_authorized_for_channel", AsyncMock(return_value=True)
+             ):
+            await bot._send_message(msg, "hello")
+
+        msg.respond.assert_not_awaited()
+        self.assertEqual(_stats["errors"], 1)
+
+    async def test_rate_limiter_allows_burst_then_times_out(self):
+        limiter = twitch_main._SendRateLimiter(1.0, 2)
+        await limiter.acquire(0.0)
+        await limiter.acquire(0.0)
+        with self.assertRaises(asyncio.TimeoutError):
+            await limiter.acquire(0.0)

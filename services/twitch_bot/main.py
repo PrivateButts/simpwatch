@@ -1125,7 +1125,11 @@ class TwitchSimpBot(commands.Bot):
             logger.debug(
                 "Ignoring own chat message channel=%s content=%r",
                 self._message_channel_name(message),
-                (getattr(message, "content", "") or "")[:80],
+                (
+                    getattr(message, "text", None)
+                    or getattr(message, "content", "")
+                    or ""
+                )[:80],
             )
             return
 
